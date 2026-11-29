@@ -1,0 +1,11 @@
+LAB 6 - COMBINED LOG OF THE THREE SCENARIOS (two-phase commit)
+Catalog: product 1, stock 10, price 10000 (Primary 5001 + read-only Replica 5002).
+Payment: user 1, balance 50000. Coordinator: Order Service. One transaction_id per order.
+The Primary is the 2PC participant. The Replica only receives COMMITTED changes (async, 5 s).
+
+[13:16:11] >>> Starting Catalog Replica (5002), Catalog Primary (5001), Payment (5004) and Order Service (5003)
+C:\Users\jonne\AppData\Local\Programs\Python\Python313\python.exe: can't open file 'C:\\Users\\jonne\\OneDrive\\Desktop\\system_lab1\\lab3\\payment_service.py': [Errno 2] No such file or directory
+C:\Users\jonne\AppData\Local\Programs\Python\Python313\python.exe: can't open file 'C:\\Users\\jonne\\OneDrive\\Desktop\\system_lab1\\lab3\\order_service.py': [Errno 2] No such file or directory
+13:16:13.237 [REPLICA] Catalog Replica on port 5002 (read-only, not a 2PC participant)
+13:16:15.222 [PRIMARY] Catalog Primary on port 5001 (product 1: stock=10, price=10000, version=1; replica http://127.0.0.1:5002, async replication, delay 5.0s)
+ERROR: Payment did not start. Are ports 5001-5004 free?

@@ -1,54 +1,102 @@
+import json
+import os
+import subprocess
 import sys
+import threading
 import time
 
 import requests
 
-PRIMARY = "http://127.0.0.1:5001"
-REPLICA = "http://127.0.0.1:5002"
+HERE = os.path.dirname(os.path.abspath(__file__))
+LOG_PATH = os.path.join(HERE, "combined_log.txt")
+
+CATALOG = "http://127.0.0.1:5001"
 ORDER = "http://127.0.0.1:5003"
+PAYMENT = "http://127.0.0.1:5004"
 
-
-def stamp():
-    return time.strftime("%H:%M:%S")
+open(LOG_PATH, "w").close()
+logfile = open(LOG_PATH, "a", buffering=1, encoding="utf-8")
+procs = []
 
 
 def say(text=""):
     print(text, flush=True)
+    logfile.write(text + "\n")
+    logfile.flush()
 
 
 def step(text):
     say()
-    say(f"[{stamp()}] {text}")
+    say(f"[{time.strftime('%H:%M:%S')}] >>> {text}")
 
 
-def call(method, url, **kwargs):
-    try:
-        return requests.request(method, url, timeout=15, **kwargs)
-    except requests.exceptions.ConnectionError:
-        say(f"ERROR: cannot connect to {url}. Is that service running?")
-        sys.exit(1)
+def start(script, *args):
+    procs.append(subprocess.Popen([sys.executable, "-u", os.path.join(HERE, script), *args],
+                                  stdout=logfile, stderr=subprocess.STDOUT, cwd=HERE))
 
 
-def read(base):
-    return call("GET", f"{base}/products/1").json()
+def wait_healthy(base, seconds=15):
+    end = time.time() + seconds
+    while time.time() < end:
+        try:
+            if requests.get(f"{base}/health", timeout=1).status_code == 200:
+                return True
+        except requests.RequestException:
+            time.sleep(0.2)
+    return False
 
 
-def show(label, p):
-    say(f"    {label:<8} price={p['price']}  stock={p['stock']}  version={p['version']}")
+def state():
+    c = requests.get(f"{CATALOG}/products/1", timeout=5).json()
+    p = requests.get(f"{PAYMENT}/accounts/1", timeout=5).json()
+    return c, p
 
 
-def make_order(source):
-    r = call("POST", f"{ORDER}/orders", json={"product_id": 1, "quantity": 1, "catalog_source": source})
-    o = r.json()
-    say(f"    Order #{o['id']} (catalog_source={source}): "
-        f"price={o['product_price']} stock={o['product_stock']} version={o['product_version']}")
-    return o
+def show_state(label, c, p):
+    say(f"    {label}")
+    say(f"      Catalog: stock={c['stock']}  reserved={c['reserved']}  available={c['available']}")
+    say(f"      Payment: balance={p['balance']}  reserved={p['reserved']}  available={p['available']}")
 
 
-def print_table(header, rows):
-    say()
-    cols = len(header)
-    widths = [max(len(str(r[i])) for r in rows + [header]) for i in range(cols)]
+def scenario(title, payload, pause=3):
+    """Reset, create one order with a pause between the phases, and show the state at each point."""
+    say("\n" + "=" * 72 + f"\n{title}\n" + "=" * 72)
+
+    step("Reset Catalog (stock 10) and Payment (balance 50000)")
+    requests.post(f"{CATALOG}/reset", timeout=5)
+    requests.post(f"{PAYMENT}/reset", timeout=5)
+    c0, p0 = state()
+    show_state("State BEFORE the order:", c0, p0)
+
+    step(f"Create the order: {json.dumps(payload)}")
+    result = {}
+
+    def call():
+        r = requests.post(f"{ORDER}/orders", json={**payload, "decision_delay": pause}, timeout=30)
+        result["status"], result["body"] = r.status_code, r.json()
+
+    t = threading.Thread(target=call)
+    t.start()
+    time.sleep(1.2)       # PREPARE is done, the coordinator is pausing before its decision
+    step("PREPARE finished, decision not sent yet. Look at the participants now:")
+    c1, p1 = state()
+    show_state("State BETWEEN the phases (reservations exist, final data unchanged):", c1, p1)
+    t.join()
+
+    o = result["body"]
+    step("Order Service answered")
+    say(f"    HTTP {result['status']}  transaction_id={o['transaction_id']}")
+    say(f"    Catalog vote: {o['votes']['catalog']['vote']}  ({o['votes']['catalog']['reason']})")
+    say(f"    Payment vote: {o['votes']['payment']['vote']}  ({o['votes']['payment']['reason']})")
+    say(f"    Decision: {o['decision']}   Order status: NEW -> {o['status']}")
+
+    c2, p2 = state()
+    show_state("State AFTER the decision:", c2, p2)
+    return o, (c0, p0), (c1, p1), (c2, p2)
+
+
+def table(header, rows):
+    widths = [max(len(str(r[i])) for r in rows + [header]) for i in range(len(header))]
     line = "  ".join("{:<" + str(w) + "}" for w in widths)
     say(line.format(*header))
     say("  ".join("-" * w for w in widths))
@@ -56,119 +104,59 @@ def print_table(header, rows):
         say(line.format(*r))
 
 
-def reset_all():
-    call("POST", f"{PRIMARY}/reset")
-    call("POST", f"{REPLICA}/reset")
+def main():
+    try:
+        say("LAB 6 - COMBINED LOG OF THE THREE SCENARIOS (two-phase commit)")
+        say("Catalog: product 1, stock 10, price 10000.  Payment: user 1, balance 50000.")
+        say("Coordinator: Order Service. Each order gets a transaction_id (tx1, tx2, tx3).")
 
+        step("Starting Catalog (5001), Payment (5004) and Order Service (5003)")
+        start("catalog_service.py", "--port", "5001")
+        start("payment_service.py", "--port", "5004")
+        start("order_service.py", "--port", "5003", "--catalog-url", CATALOG, "--payment-url", PAYMENT)
+        for name, url in (("Catalog", CATALOG), ("Payment", PAYMENT), ("Order", ORDER)):
+            if not wait_healthy(url):
+                say(f"ERROR: {name} did not start. Are ports 5001, 5003 and 5004 free?")
+                return
+        say("    All three services are running.")
 
-def fmt(p, field):
-    return f"{p[field]}, v{p['version']}"
+        o1, b1, _, a1 = scenario("EXPERIMENT 1: SUCCESSFUL ORDER  (quantity 2, amount 20000)",
+                                 {"product_id": 1, "user_id": 1, "quantity": 2, "amount": 20000})
+        o2, b2, m2, a2 = scenario("EXPERIMENT 2: INSUFFICIENT STOCK  (quantity 20, amount 20000)",
+                                  {"product_id": 1, "user_id": 1, "quantity": 20, "amount": 20000})
+        o3, b3, m3, a3 = scenario("EXPERIMENT 3: INSUFFICIENT BALANCE  (quantity 6, amount 60000)",
+                                  {"product_id": 1, "user_id": 1, "quantity": 6, "amount": 60000})
 
-
-def experiment_async():
-    say("=" * 64)
-    say("EXPERIMENT 1: ASYNCHRONOUS REPLICATION")
-    say("=" * 64)
-    reset_all()
-
-    step("1. Check that primary and replica hold the same product (version 1)")
-    p, r = read(PRIMARY), read(REPLICA)
-    show("Primary", p)
-    show("Replica", r)
-    o0 = make_order("replica")
-    rows = [("Before update", fmt(p, "price"), fmt(r, "price"), o0["product_price"])]
-
-    step("2. Update the primary: price 450000, mode async")
-    t0 = time.perf_counter()
-    resp = call("PUT", f"{PRIMARY}/products/1", json={"price": 450000, "mode": "async"})
-    ms = (time.perf_counter() - t0) * 1000
-    say(f"    Primary answered {resp.json()['status']} after {ms:.0f} ms (it did not wait for the replica)")
-    t_update = time.perf_counter()
-
-    step("3. IMMEDIATELY read the product from the primary and the replica")
-    p, r = read(PRIMARY), read(REPLICA)
-    show("Primary", p)
-    show("Replica", r)
-    if r["version"] < p["version"]:
-        say("    -> The replica is behind: this is a STALE READ.")
-
-    step("4. Create an order with catalog_source=replica (while the replica lags)")
-    o1 = make_order("replica")
-    if o1["product_price"] != p["price"]:
-        say(f"    -> The order got the OLD price {o1['product_price']} (primary already has {p['price']}).")
-    rows.append(("Immediately after async PUT", fmt(p, "price"), fmt(r, "price"),
-                 f"Old price {o1['product_price']}"))
-
-    step("5. Wait until the update reaches the replica (checking every 0.5 s)")
-    while True:
-        r = read(REPLICA)
-        waited = time.perf_counter() - t_update
-        if r["version"] >= p["version"] or waited > 20:
-            break
-        time.sleep(0.5)
-    say(f"    Replica received version {r['version']} about {waited:.1f} s after the update.")
-
-    step("6. Repeat the reads and the order")
-    p, r = read(PRIMARY), read(REPLICA)
-    show("Primary", p)
-    show("Replica", r)
-    o2 = make_order("replica")
-    rows.append(("After 5 seconds", fmt(p, "price"), fmt(r, "price"),
-                 f"New price {o2['product_price']}"))
-
-    say()
-    say("RESULTS TABLE - Experiment 1 (price)")
-    print_table(("Time", "Primary", "Replica", "Order sees"), rows)
-
-
-def experiment_sync():
-    say()
-    say("=" * 64)
-    say("EXPERIMENT 2: SYNCHRONOUS REPLICATION")
-    say("=" * 64)
-
-    step("1. State before the update")
-    p, r = read(PRIMARY), read(REPLICA)
-    show("Primary", p)
-    show("Replica", r)
-
-    step("2. Update the primary: stock 5, mode sync (watch the replica log for 'APPLIED' and 'ACK')")
-    t0 = time.perf_counter()
-    resp = call("PUT", f"{PRIMARY}/products/1", json={"stock": 5, "mode": "sync"})
-    ms = (time.perf_counter() - t0) * 1000
-    body = resp.json()
-    say(f"    Primary answered {body['status']} after {ms:.0f} ms (it waited for the replica's ACK)")
-    say(f"    {body.get('replication', '')}")
-
-    step("3. After SUCCESS, read the product from both catalogues")
-    p, r = read(PRIMARY), read(REPLICA)
-    show("Primary", p)
-    show("Replica", r)
-
-    step("4. Create an order with catalog_source=replica")
-    o = make_order("replica")
-
-    say()
-    say("RESULTS TABLE - Experiment 2 (stock)")
-    print_table(("Node", "Result after SUCCESS"), [
-        ("Catalog Primary", f"stock {p['stock']}, version {p['version']}"),
-        ("Catalog Replica", f"stock {r['stock']}, version {r['version']}"),
-        ("Order Service", f"receives stock {o['product_stock']} and version {o['product_version']}"),
-    ])
-    if p["version"] != 3:
+        say("\n" + "=" * 72 + "\nRESULTS TABLES\n" + "=" * 72)
+        say("\nExperiment 1 (transaction " + o1["transaction_id"] + ")")
+        table(("Value", "Before", "After COMMIT"), [
+            ("Catalog stock", b1[0]["stock"], a1[0]["stock"]),
+            ("Payment balance", b1[1]["balance"], a1[1]["balance"]),
+            ("Order status", "NEW", o1["status"]),
+        ])
+        say("\nAll scenarios")
+        table(("Scenario", "Tx", "Catalog", "Payment", "Order", "Result"), [
+            ("Successful", o1["transaction_id"], o1["votes"]["catalog"]["vote"], o1["votes"]["payment"]["vote"],
+             o1["decision"], f"stock {b1[0]['stock']}->{a1[0]['stock']}, balance {b1[1]['balance']}->{a1[1]['balance']}"),
+            ("No stock", o2["transaction_id"], o2["votes"]["catalog"]["vote"], o2["votes"]["payment"]["vote"],
+             o2["decision"], f"data unchanged (stock {a2[0]['stock']}, balance {a2[1]['balance']}); "
+                             f"Payment reservation {m2[1]['reserved']} released -> {a2[1]['reserved']}"),
+            ("No money", o3["transaction_id"], o3["votes"]["catalog"]["vote"], o3["votes"]["payment"]["vote"],
+             o3["decision"], f"data unchanged (stock {a3[0]['stock']}, balance {a3[1]['balance']}); "
+                             f"Catalog reservation {m3[0]['reserved']} released -> {a3[0]['reserved']}"),
+        ])
         say()
-        say(f"Note: version is {p['version']}. The lab expects version 3 when this runs right after the async experiment.")
+        say("Log lines of the three services are mixed into this file in time order.")
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.terminate()
+        for p in procs:
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()
 
 
 if __name__ == "__main__":
-    mode = sys.argv[1] if len(sys.argv) > 1 else "all"
-    if mode == "async":
-        experiment_async()
-    elif mode == "sync":
-        experiment_sync()
-    elif mode == "all":
-        experiment_async()
-        experiment_sync()
-    else:
-        say("Usage: python experiment.py [async|sync|all]")
-        sys.exit(1)
+    main()
